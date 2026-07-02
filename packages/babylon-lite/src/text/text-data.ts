@@ -204,7 +204,7 @@ function packGlyphAtSlot(
     out[w + 8] = atlasSlot.glyphLocX;
     out[w + 9] = atlasSlot.glyphLocY;
     out[w + 10] = atlasSlot.bandMaxX;
-    out[w + 11] = atlasSlot.bandMaxY;
+    out[w + 11] = atlasSlot.bandMaxY | atlasSlot.flags;
     out[w + 12] = bandScaleX;
     out[w + 13] = bandScaleY;
     out[w + 14] = bandOffsetX;

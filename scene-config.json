@@ -1715,6 +1715,46 @@
         "skipPerf": true
     },
     {
+        "id": 182,
+        "slug": "scene182-slug-custom-curves",
+        "name": "Scene 182 - Slug Custom Curves",
+        "maxRawKB": 34,
+        "description": "Render arbitrary vector shapes by feeding hand-authored quadratic-Bézier outlines directly into the Slug glyph pipeline — no font, no text-shaper. Row 1: flat fills (lines, quadratics, cubic conversion, a reverse-wound hole). Row 2: the same shapes with fill gradients and dashed strokes, synthesised from filled geometry. Row 3: even-odd shapes (hexagram, pentagram, frames, two-circle ring) using the native even-odd fill rule.",
+        "tags": ["text", "slug", "vector", "2d", "demo", "interactive"],
+        "skipParity": true,
+        "skipPerf": true
+    },
+    {
+        "id": 183,
+        "slug": "scene183-slug-native-features",
+        "name": "Scene 183 - Slug Native Features",
+        "maxRawKB": 32,
+        "description": "Showcase of the five native Slug rendering paths driven directly by per-glyph feature flags in the fragment shader (no geometry fakes): EVENODD (even-odd fill rule), LINEAR (straight-segment outlines), GRADIENT (native linear & radial fill gradients), MULTICOLOR (one glyph as stacked colour layers, the COLR emoji primitive), and STROKE (native CPU-stroked outlines with round caps, joins and dashing).",
+        "tags": ["text", "slug", "vector", "2d", "demo", "interactive"],
+        "skipParity": true,
+        "skipPerf": true
+    },
+    {
+        "id": 184,
+        "slug": "scene184-slug-lottie-flipbook",
+        "name": "Scene 184 - Slug Lottie Flip-book",
+        "maxRawKB": 40,
+        "description": "Experimental: plays a real Lottie animation (the Microsoft Teams logo) through the Slug glyph pipeline with no Lottie renderer, no GPU path morphing, and no tessellator. Because every Lottie keyframe keeps a constant vertex count and no layer appears or disappears, each frame is pre-baked on the CPU into a fixed set of flat-filled Slug glyphs (cubic-to-quadratic, Y-flipped and centred), and playback is a flip-book that swaps which pre-baked glyphs the renderer draws. Gradients are collapsed to a representative colour in this first minimal pass.",
+        "tags": ["text", "slug", "vector", "2d", "lottie", "demo", "interactive", "experimental"],
+        "skipParity": true,
+        "skipPerf": true
+    },
+    {
+        "id": 185,
+        "slug": "scene185-slug-flag-playground",
+        "name": "Scene 185 - Slug Flag Playground",
+        "maxRawKB": 38,
+        "description": "Interactive companion to scene 183: a single self-intersecting trefoil-knot outline that the fragment shader re-interprets live as the user flips its per-glyph Slug feature flags — LINEAR (bit 8, quadratic vs straight segments), STROKE count (bits 9-11, outline instead of fill), EVENODD (bit 12, even-odd hole in the doubly-wound knot centre), GRADIENT (bits 13-15, none/linear/radial), and MULTICOLOR (bit 16, stacked colour layers). The three top-level shader paths (fill/stroke/multicolor) are mutually exclusive so inapplicable controls grey out, and a readout shows the exact packed glyphFlags bit-word, tying each UI toggle to the bits in glyph-storage.ts and slug.frag.wgsl.",
+        "tags": ["text", "slug", "vector", "2d", "demo", "interactive"],
+        "skipParity": true,
+        "skipPerf": true
+    },
+    {
         "id": 200,
         "slug": "scene200-high-precision-jitter-hpm-off",
         "name": "Scene 200 - LWR Demo (HPM off, FO off)",

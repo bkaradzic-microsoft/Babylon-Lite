@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <title>Babylon Lite - Scene 185: Slug Flag Playground (Bundle)</title>
+        <style>
+            html,
+            body {
+                margin: 0;
+                padding: 0;
+                width: 100%;
+                height: 100%;
+                overflow: hidden;
+                background: #0d1117;
+            }
+            canvas {
+                width: 100%;
+                height: 100%;
+                display: block;
+            }
+            #panel {
+                position: absolute;
+                top: 16px;
+                left: 16px;
+                z-index: 10;
+            }
+        </style>
+    </head>
+    <body>
+        <canvas id="renderCanvas"></canvas>
+        <div id="panel">
+            <select id="path">
+                <option value="fill">Fill</option>
+                <option value="stroke">Stroke</option>
+                <option value="multicolor">Multicolor</option>
+            </select>
+            <select id="fillRule">
+                <option value="nonzero">Nonzero</option>
+                <option value="evenodd">Even-odd</option>
+            </select>
+            <select id="geom">
+                <option value="quadratic">Quadratic</option>
+                <option value="linear">Linear</option>
+            </select>
+            <select id="gradient">
+                <option value="none">None</option>
+                <option value="linear">Linear</option>
+                <option value="radial">Radial</option>
+            </select>
+            <select id="cap">
+                <option value="flat">Flat</option>
+                <option value="square">Square</option>
+                <option value="round" selected>Round</option>
+                <option value="triangle">Triangle</option>
+            </select>
+            <select id="join">
+                <option value="miter">Miter</option>
+                <option value="bevel">Bevel</option>
+                <option value="round">Round</option>
+            </select>
+            <select id="dash">
+                <option value="none">None</option>
+                <option value="dash">Dash</option>
+                <option value="dot">Dot</option>
+                <option value="dashdot">Dash-dot</option>
+                <option value="dashdotdot">Dash-dot-dot</option>
+                <option value="longshort">Long-short</option>
+                <option value="longshortdot">Long-short-dot</option>
+            </select>
+            <input id="strokeWidth" type="range" min="8" max="120" step="1" value="44" />
+            <input id="rot" type="range" min="-180" max="180" step="1" value="0" />
+            <span class="val" id="rotVal">0°</span>
+            <input id="opacity" type="range" min="0" max="1" step="0.01" value="1" />
+            <span class="val" id="opacityVal">1.00</span>
+            <pre id="flags"></pre>
+        </div>
+        <script src="/loader.js"></script>
+        <script type="module" src="/lite/bundle/scene185.js"></script>
+    </body>
+</html>

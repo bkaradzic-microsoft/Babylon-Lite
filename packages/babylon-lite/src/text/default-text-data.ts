@@ -1,4 +1,6 @@
-/** Default convenience TextData: shapes text + extracts curves into a fresh GlyphStorage. */
+/** Default convenience TextData: shapes text (with optional emoji fallback) + extracts curves
+ *  into a fresh GlyphStorage. When an emoji (color) fallback font is supplied, color glyphs are
+ *  expanded into COLR layers and laid out as a second run/curve-set, so emoji render in color. */
 
 import type { Font } from "./font.js";
 import { extractGlyphCurves } from "./glyph-extraction.js";
@@ -6,7 +8,7 @@ import type { CurveSetId, GlyphCurves, GlyphStorage } from "./glyph-storage.js";
 import { createGlyphStorage, disposeGlyphStorage, updateGlyphStorage } from "./glyph-storage.js";
 import type { GlyphRun, TextData } from "./text-data.js";
 import { createTextData, disposeTextData, updateTextData } from "./text-data.js";
-import type { TextLayoutOptions } from "./layout.js";
+import type { LaidText, TextLayoutOptions } from "./layout.js";
 import { layoutText } from "./layout.js";
 import { getFontFamily } from "text-shaper";
 
@@ -20,14 +22,16 @@ export interface DefaultTextData extends TextData {
     readonly width: number;
     /** Pixel-space height of the laid-out run (lines × line-height). */
     readonly height: number;
-    /** @internal Font used to shape this data. */
+    /** @internal Primary font used to shape this data. */
     readonly _font: Font;
+    /** @internal Font stack: `[primary, ...fallbacks]`. The same order is used by layout. */
+    readonly _fonts: Font[];
     /** @internal Font size in pixels used to shape this data. */
     readonly _fontSizePx: number;
     /** @internal Layout options captured at create-time. */
     readonly _options: TextLayoutOptions | undefined;
-    /** @internal Curve-set id derived from the font's family name. */
-    readonly _curveSetId: CurveSetId;
+    /** @internal Curve-set id per font index (parallel to `_fonts`). */
+    readonly _curveSetIds: CurveSetId[];
     /** @internal GlyphStorage owned by this DefaultTextData. Disposed by `disposeDefaultTextData`. */
     readonly _storage: GlyphStorage;
 }
@@ -38,9 +42,45 @@ function familyCurveSetId(font: Font): CurveSetId {
     return (font._font.name && getFontFamily(font._font.name)) || "font";
 }
 
+/** Build glyph runs from a laid-out block: extract each run's outline ids from its font into a
+ *  per-curve-set inner map, and assemble the `GlyphRun` list. The primary run (font index 0) is
+ *  always emitted first so callers can treat `data.runs[0]` as the text run. */
+function buildRuns(
+    fonts: Font[],
+    curveSetIds: CurveSetId[],
+    laid: LaidText,
+    textColor: readonly [number, number, number, number] | undefined
+): { runs: GlyphRun[]; curveSetMap: Map<CurveSetId, Map<number, GlyphCurves>> } {
+    const curveSetMap = new Map<CurveSetId, Map<number, GlyphCurves>>();
+    const runs: GlyphRun[] = [];
+    for (const laidRun of laid.runs) {
+        const font = fonts[laidRun.fontIndex]!;
+        const curveSetId = curveSetIds[laidRun.fontIndex]!;
+        let inner = curveSetMap.get(curveSetId);
+        if (!inner) {
+            inner = new Map<number, GlyphCurves>();
+            curveSetMap.set(curveSetId, inner);
+        }
+        extractGlyphCurves(font, laidRun.glyphIds, inner);
+        runs.push({
+            curveSet: curveSetId,
+            glyphs: laidRun.glyphs,
+            pixelsPerFontUnit: laidRun.pixelsPerFontUnit,
+            // Color (emoji) runs carry per-glyph palette colors; only the primary text run uses
+            // the caller's text color as its default.
+            defaultColor: laidRun.isColor ? undefined : textColor,
+        });
+    }
+    return { runs, curveSetMap };
+}
+
 /** Shape `text` with the default layout, extract glyph curves, and bundle into a
- *  `DefaultTextData`. `textColor` is applied as the run's defaultColor (per-glyph color
+ *  `DefaultTextData`. `textColor` is applied as the (primary) run's defaultColor (per-glyph color
  *  overrides remain available via direct `updateTextData(replaceRun)` calls).
+ *
+ *  Pass `emojiFont` (a COLR/CPAL color font, e.g. Twemoji) to render emoji in color: any glyph the
+ *  primary font lacks — or that requests emoji presentation (VS16) — is shaped from the emoji font
+ *  and its color layers laid out as an additional run.
  *
  *  The returned `DefaultTextData` owns its underlying `GlyphStorage` — release both with
  *  `disposeDefaultTextData(data)`. */
@@ -49,57 +89,44 @@ export function createDefaultTextData(
     fontSizePx: number,
     text: string,
     textColor?: readonly [number, number, number, number],
-    options?: TextLayoutOptions
+    options?: TextLayoutOptions,
+    emojiFont?: Font
 ): DefaultTextData {
-    const laid = layoutText(font, text, fontSizePx, options);
-    const innerCurves = new Map<number, GlyphCurves>();
-    const ids = new Set<number>();
-    for (const g of laid.glyphs) {
-        ids.add(g.glyphId);
-    }
-    extractGlyphCurves(font, ids, innerCurves);
-    const curveSetId = familyCurveSetId(font);
-    const storage = createGlyphStorage(new Map([[curveSetId, innerCurves]]));
-    const run: GlyphRun = {
-        curveSet: curveSetId,
-        glyphs: laid.glyphs,
-        pixelsPerFontUnit: laid.pixelsPerFontUnit,
-        defaultColor: textColor,
-    };
-    return Object.assign(createTextData(storage, [run]), {
+    const fonts = emojiFont ? [font, emojiFont] : [font];
+    const curveSetIds = fonts.map(familyCurveSetId);
+    const laid = layoutText(fonts, text, fontSizePx, options);
+    const { runs, curveSetMap } = buildRuns(fonts, curveSetIds, laid, textColor);
+    const storage = createGlyphStorage(curveSetMap);
+    return Object.assign(createTextData(storage, runs), {
         width: laid.width,
         height: laid.height,
         _font: font,
+        _fonts: fonts,
         _fontSizePx: fontSizePx,
         _options: options,
-        _curveSetId: curveSetId,
+        _curveSetIds: curveSetIds,
         _storage: storage,
     }) as DefaultTextData;
 }
 
-/** Re-shape `text` and apply the new run via `updateTextData(replaceRun)`. New glyphs are
- *  added to the storage in place. When `textColor` is omitted, the live run's existing
- *  `defaultColor` is preserved (so any caller-driven color override survives a text re-shape). */
+/** Re-shape `text` and rebuild the run list. New glyphs are added to the storage in place. When
+ *  `textColor` is omitted, the live primary run's existing `defaultColor` is preserved (so any
+ *  caller-driven color override survives a text re-shape). */
 export function updateDefaultTextData(data: DefaultTextData, text: string, textColor?: readonly [number, number, number, number]): void {
-    const laid = layoutText(data._font, text, data._fontSizePx, data._options);
-    // Extract any new glyph outlines and add them to the storage; existing ids are a no-op.
-    const innerCurves = new Map<number, GlyphCurves>();
-    const ids = new Set<number>();
-    for (const g of laid.glyphs) {
-        ids.add(g.glyphId);
+    const laid = layoutText(data._fonts, text, data._fontSizePx, data._options);
+
+    // Preserve the primary run's current default color when the caller doesn't override it. The
+    // primary run is the one drawing from the primary font's curve set.
+    const primaryCurveSetId = data._curveSetIds[0]!;
+    const prevPrimaryRun = data.runs.find((r) => r.curveSet === primaryCurveSetId);
+    const resolvedColor = textColor ?? prevPrimaryRun?.defaultColor;
+
+    const { runs, curveSetMap } = buildRuns(data._fonts, data._curveSetIds, laid, resolvedColor);
+    // Add any newly-seen outlines to each curve set in place (existing ids are a no-op).
+    for (const [curveSetId, inner] of curveSetMap) {
+        updateGlyphStorage(data._storage, curveSetId, inner);
     }
-    extractGlyphCurves(data._font, ids, innerCurves);
-    updateGlyphStorage(data._storage, data._curveSetId, innerCurves);
-    // Always use the current `data.runs[0]` as the previous reference; a DefaultTextData
-    // owns exactly one run and the caller may have swapped it out via their own ops.
-    const previousRun = data.runs[0]!;
-    const newRun: GlyphRun = {
-        curveSet: data._curveSetId,
-        glyphs: laid.glyphs,
-        pixelsPerFontUnit: laid.pixelsPerFontUnit,
-        defaultColor: textColor ?? previousRun.defaultColor,
-    };
-    updateTextData(data, { update: "replaceRun", previous: previousRun, run: newRun });
+    updateTextData(data, { update: "reset", runs, storage: data._storage });
     // Refresh the cached width/height on the branded object.
     Object.assign(data, { width: laid.width, height: laid.height });
 }

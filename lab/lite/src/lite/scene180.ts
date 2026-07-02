@@ -32,12 +32,19 @@ function currentColor(): [number, number, number, number] {
 
 async function run(): Promise<void> {
     const engine = await createEngine(canvas);
-    const font = await loadFont("/fonts/Inter.ttf");
+    const [font, emojiFont] = await Promise.all([loadFont("/fonts/Inter.ttf"), loadFont("/fonts/TwemojiMozilla.ttf")]);
 
-    const data = createDefaultTextData(font, 48, textarea.value, currentColor(), {
-        maxWidth: 600,
-        align: "left",
-    });
+    const data = createDefaultTextData(
+        font,
+        48,
+        textarea.value,
+        currentColor(),
+        {
+            maxWidth: 600,
+            align: "left",
+        },
+        emojiFont
+    );
 
     const layer = createTextLayer(data, {
         positionPx: { x: 360, y: 380 },

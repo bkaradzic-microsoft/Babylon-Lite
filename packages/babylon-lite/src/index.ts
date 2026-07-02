@@ -590,7 +590,7 @@ export type { Font } from "./text/font.js";
 export { loadFont, createFontFromBuffer } from "./text/font.js";
 export { extractGlyphCurves, cubicToQuadratics } from "./text/glyph-extraction.js";
 export type { TextLayoutOptions } from "./text/layout.js";
-export type { GlyphStorage, CurveSetId, QuadCurve, GlyphBounds, GlyphCurves } from "./text/glyph-storage.js";
+export type { GlyphStorage, CurveSetId, QuadCurve, GlyphBounds, GlyphCurves, GlyphFillRule, GlyphGradient, GlyphLayer } from "./text/glyph-storage.js";
 export { createGlyphStorage, updateGlyphStorage, disposeGlyphStorage } from "./text/glyph-storage.js";
 export type { TextData, PlacedGlyph, GlyphRun, TextDataUpdate } from "./text/text-data.js";
 export { createTextData, updateTextData, disposeTextData } from "./text/text-data.js";

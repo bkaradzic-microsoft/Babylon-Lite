@@ -50,14 +50,79 @@ export type GlyphBounds = {
     readonly yMax: number;
 };
 
+/** Fill rule used to resolve overlapping / nested contours of a glyph outline.
+ *  - `"nonzero"` (default): a pixel is inside when the signed winding number is non-zero.
+ *    Nested holes must be wound opposite their enclosing contour.
+ *  - `"evenodd"`: a pixel is inside when it is crossed an odd number of times, regardless of
+ *    winding direction. Lets overlapping same-wound contours punch holes (SVG `fill-rule`). */
+export type GlyphFillRule = "nonzero" | "evenodd";
+
+/** A fill gradient multiplied over a glyph's coverage in the shader (evaluated in the glyph's
+ *  own font-unit space, i.e. the same coordinates as its `curves`).
+ *  - `"linear"`: colour ramps from `color0` at `p0` to `color1` at `p1` along the p0→p1 axis.
+ *  - `"radial"`: colour ramps from `color0` at `center` to `color1` at `radius` (and beyond). */
+export type GlyphGradient =
+    | {
+          readonly type: "linear";
+          readonly p0: readonly [number, number];
+          readonly p1: readonly [number, number];
+          readonly color0: readonly [number, number, number, number];
+          readonly color1: readonly [number, number, number, number];
+      }
+    | {
+          readonly type: "radial";
+          readonly center: readonly [number, number];
+          readonly radius: number;
+          readonly color0: readonly [number, number, number, number];
+          readonly color1: readonly [number, number, number, number];
+      };
+
+/** One colour layer of a MULTICOLOR glyph: an outline plus an sRGB colour (0..1). Layers are
+ *  composited bottom → top, mirroring COLR/CPAL colour-glyph layering. */
+export type GlyphLayer = {
+    readonly curves: readonly QuadCurve[];
+    readonly color: readonly [number, number, number];
+};
+
 /** Complete outline data for one glyph id, ready to be packed into a `GlyphStorage` atlas. */
 export type GlyphCurves = {
     readonly glyphId: number;
     readonly curves: readonly QuadCurve[];
     readonly bounds: GlyphBounds;
+    /** Fill rule for resolving overlapping/nested contours. Defaults to `"nonzero"`. */
+    readonly fillRule?: GlyphFillRule;
+    /** When true the outline is treated as straight line segments (each curve's p0→p2, the
+     *  control point p1 ignored) using the shader's cheaper linear-coverage path. Defaults to
+     *  false (quadratic Béziers). */
+    readonly linear?: boolean;
+    /** Optional fill gradient multiplied over the glyph colour by the shader. */
+    readonly gradient?: GlyphGradient;
+    /** Optional colour layers (COLR-style). When present the glyph renders as a stack of these
+     *  layers (each with its own colour), sharing one band grid; `curves` is then ignored. */
+    readonly layers?: readonly GlyphLayer[];
+    /** Optional closed contiguous quadratic run (a CPU-stroked outline) rendered via the native
+     *  stroke path: filled directly with no band structure. Limited to 1-7 segments; `curves` and
+     *  band data are ignored when present. Consecutive segments must share endpoints
+     *  (`run[i].p2 == run[i+1].p0`) and the run must close (`run[n-1].p2 == run[0].p0`). */
+    readonly strokeRun?: readonly QuadCurve[];
     /** @internal Lazily-computed band partitioning (memoized by `buildGlyphBands`). */
     _bands?: GlyphBands;
 };
+
+// ─── Slug glyph-data flag bits (packed into slugAtlas.w alongside bandMaxY) ────
+// These mirror Eric Lengyel's reference shader's `glyphData.w` bit layout so the WGSL
+// fragment shader can select feature paths at runtime. bits 0-7 hold bandMaxY.
+
+/** @internal Outline is made of straight line segments, not quadratic Béziers (bit 8). */
+export const GLYPH_FLAG_LINEAR = 0x0100;
+/** @internal Even-odd fill rule instead of non-zero winding (bit 12). */
+export const GLYPH_FLAG_EVENODD = 0x1000;
+/** @internal Stroke segment count occupies bits 9-11 (0 ⇒ not a stroke glyph). */
+export const GLYPH_STROKE_COUNT_SHIFT = 9;
+/** @internal Gradient type occupies bits 13-15 (0 ⇒ no gradient, 1 ⇒ linear, 2 ⇒ radial). */
+export const GLYPH_GRADIENT_TYPE_SHIFT = 13;
+/** @internal Glyph is a stack of colour layers (bit 16); glyphLoc points to a colour header. */
+export const GLYPH_FLAG_MULTICOLOR = 0x10000;
 
 // ─── Public types ─────────────────────────────────────────────────────────
 
@@ -100,6 +165,9 @@ export type AtlasSlot = {
     /** Number of bands per axis used when packing (≤ 8). */
     vBandCount: number;
     hBandCount: number;
+    /** Slug glyph-data feature flags (bits 8-15) OR-ed into slugAtlas.w alongside bandMaxY.
+     *  See `GLYPH_FLAG_*` / `GLYPH_*_SHIFT`. 0 for a plain non-zero-winding fill glyph. */
+    flags: number;
 };
 
 /** @internal CPU + (lazy) GPU staging packed from a `GlyphStorage`'s glyph outlines.
@@ -251,21 +319,31 @@ function ensureBandCapacity(atlas: SharedAtlas, neededTexels: number): void {
 /** @internal Append `glyph` to `atlas`. Returns the new slot. Caller must guarantee
  *  glyph is not already present. */
 export function packAppendGlyph(atlas: SharedAtlas, glyph: GlyphCurves): AtlasSlot {
+    if (glyph.strokeRun && glyph.strokeRun.length > 0) {
+        return packAppendStrokeGlyph(atlas, glyph.strokeRun);
+    }
+    if (glyph.layers && glyph.layers.length > 0) {
+        return packAppendMulticolorGlyph(atlas, glyph);
+    }
     const bands = buildGlyphBands(glyph);
     const curves = glyph.curves;
+    // Line glyphs pack ONE texel per curve (both endpoints in a single texel); quadratic
+    // glyphs pack TWO (p0,p1 then p2). A curve's texels must not straddle a row boundary.
+    const isLinear = glyph.linear === true;
+    const texelsPerCurve = isLinear ? 1 : 2;
 
-    // ── Curve texels: 2 texels per curve, must not straddle a row boundary. ──
+    // ── Curve texels. ──
     let curveTexel = atlas.curveTexelsUsed;
     const startTexel = curveTexel;
     const curveTexelPositions: number[] = new Array(curves.length);
     for (let i = 0; i < curves.length; i++) {
-        const row0 = (curveTexel / TEX_WIDTH) | 0;
-        const row1 = ((curveTexel + 1) / TEX_WIDTH) | 0;
-        if (row0 !== row1) {
-            curveTexel = row1 * TEX_WIDTH;
+        const rowStart = (curveTexel / TEX_WIDTH) | 0;
+        const rowLast = ((curveTexel + texelsPerCurve - 1) / TEX_WIDTH) | 0;
+        if (rowStart !== rowLast) {
+            curveTexel = (rowStart + 1) * TEX_WIDTH;
         }
         curveTexelPositions[i] = curveTexel;
-        curveTexel += 2;
+        curveTexel += texelsPerCurve;
     }
     const curveTexelsEnd = curveTexel;
     ensureCurveCapacity(atlas, curveTexelsEnd);
@@ -275,26 +353,91 @@ export function packAppendGlyph(atlas: SharedAtlas, glyph: GlyphCurves): AtlasSl
         const c = curves[i]!;
         const tl = curveTexelPositions[i]!;
         const o0 = tl * 4;
-        curveData[o0] = c.p0x;
-        curveData[o0 + 1] = c.p0y;
-        curveData[o0 + 2] = c.p1x;
-        curveData[o0 + 3] = c.p1y;
-        const o1 = (tl + 1) * 4;
-        curveData[o1] = c.p2x;
-        curveData[o1 + 1] = c.p2y;
-        // (.zw left zero; padded.)
+        if (isLinear) {
+            // Straight segment: endpoints p0 → p2 (the control point p1 is ignored).
+            curveData[o0] = c.p0x;
+            curveData[o0 + 1] = c.p0y;
+            curveData[o0 + 2] = c.p2x;
+            curveData[o0 + 3] = c.p2y;
+        } else {
+            curveData[o0] = c.p0x;
+            curveData[o0 + 1] = c.p0y;
+            curveData[o0 + 2] = c.p1x;
+            curveData[o0 + 3] = c.p1y;
+            const o1 = (tl + 1) * 4;
+            curveData[o1] = c.p2x;
+            curveData[o1 + 1] = c.p2y;
+            // (.zw left zero; padded.)
+        }
     }
     atlas.curveTexelsUsed = curveTexelsEnd;
 
-    // ── Band block: headers must not straddle a row; followed by curve-index lists. ──
+    // ── Optional gradient: 3 contiguous curve texels (geom, color0, color1). ──
+    let gradType = 0;
+    let gradLocX = 0;
+    let gradLocY = 0;
+    if (glyph.gradient) {
+        const g = glyph.gradient;
+        // geom encodes the ramp so the shader computes t in [0,1]:
+        //   linear: t = geom.x*x + geom.y*y + geom.z        (projection onto the p0→p1 axis)
+        //   radial: t = length(x*geom.z - geom.x, y*geom.z - geom.y)  (= |pos-center|/radius)
+        let geomX: number;
+        let geomY: number;
+        let geomZ: number;
+        if (g.type === "linear") {
+            gradType = 1;
+            const dx = g.p1[0] - g.p0[0];
+            const dy = g.p1[1] - g.p0[1];
+            const len2 = dx * dx + dy * dy || 1;
+            geomX = dx / len2;
+            geomY = dy / len2;
+            geomZ = -(g.p0[0] * dx + g.p0[1] * dy) / len2;
+        } else {
+            gradType = 2;
+            const invR = g.radius !== 0 ? 1 / g.radius : 0;
+            geomZ = invR;
+            geomX = g.center[0] * invR;
+            geomY = g.center[1] * invR;
+        }
+        let gradTexel = atlas.curveTexelsUsed;
+        const rowStart = (gradTexel / TEX_WIDTH) | 0;
+        const rowLast = ((gradTexel + 2) / TEX_WIDTH) | 0;
+        if (rowStart !== rowLast) {
+            gradTexel = (rowStart + 1) * TEX_WIDTH;
+        }
+        ensureCurveCapacity(atlas, gradTexel + 3);
+        const cd = atlas.curveTexData;
+        const go = gradTexel * 4;
+        cd[go] = geomX;
+        cd[go + 1] = geomY;
+        cd[go + 2] = geomZ;
+        const c0 = (gradTexel + 1) * 4;
+        cd[c0] = g.color0[0];
+        cd[c0 + 1] = g.color0[1];
+        cd[c0 + 2] = g.color0[2];
+        cd[c0 + 3] = g.color0[3];
+        const c1 = (gradTexel + 2) * 4;
+        cd[c1] = g.color1[0];
+        cd[c1 + 1] = g.color1[1];
+        cd[c1 + 2] = g.color1[2];
+        cd[c1 + 3] = g.color1[3];
+        gradLocX = gradTexel % TEX_WIDTH;
+        gradLocY = (gradTexel / TEX_WIDTH) | 0;
+        atlas.curveTexelsUsed = gradTexel + 3;
+    }
+    // ── Band block: an optional leading gradient-pointer texel, then headers (which must not
+    // straddle a row), then the curve-index lists. The gradient pointer lives at glyphLoc.x-1
+    // (same row) so the shader can find the gradient data from glyphData.xy. ──
+    const pointerTexels = gradType !== 0 ? 1 : 0;
     const headerCount = bands.hBandCount + bands.vBandCount;
     let bandStart = atlas.bandTexelsUsed;
     const curX = bandStart % TEX_WIDTH;
-    if (curX + headerCount > TEX_WIDTH) {
+    if (curX + pointerTexels + headerCount > TEX_WIDTH) {
         bandStart = (((bandStart / TEX_WIDTH) | 0) + 1) * TEX_WIDTH;
     }
-    const glyphLocX = bandStart % TEX_WIDTH;
-    const glyphLocY = (bandStart / TEX_WIDTH) | 0;
+    const blockStart = bandStart + pointerTexels;
+    const glyphLocX = blockStart % TEX_WIDTH;
+    const glyphLocY = (blockStart / TEX_WIDTH) | 0;
 
     const allBands = [...bands.hBands, ...bands.vBands];
     let curveListOffset = headerCount;
@@ -303,13 +446,19 @@ export function packAppendGlyph(atlas: SharedAtlas, glyph: GlyphCurves): AtlasSl
         bandOffsets[i] = curveListOffset;
         curveListOffset += allBands[i]!.curveIndices.length;
     }
-    const bandTexelsEnd = bandStart + curveListOffset;
+    const bandTexelsEnd = blockStart + curveListOffset;
     ensureBandCapacity(atlas, bandTexelsEnd);
 
     const bandData = atlas.bandTexData;
+    // Gradient pointer (at glyphLoc.x - 1), if any.
+    if (pointerTexels !== 0) {
+        const pd = bandStart * 4;
+        bandData[pd] = gradLocX;
+        bandData[pd + 1] = gradLocY;
+    }
     // Headers.
     for (let i = 0; i < allBands.length; i++) {
-        const tl = bandStart + i;
+        const tl = blockStart + i;
         const di = tl * 4;
         bandData[di] = allBands[i]!.curveIndices.length;
         bandData[di + 1] = bandOffsets[i]!;
@@ -317,7 +466,7 @@ export function packAppendGlyph(atlas: SharedAtlas, glyph: GlyphCurves): AtlasSl
     // Curve refs.
     for (let i = 0; i < allBands.length; i++) {
         const band = allBands[i]!;
-        const listStart = bandStart + bandOffsets[i]!;
+        const listStart = blockStart + bandOffsets[i]!;
         for (let j = 0; j < band.curveIndices.length; j++) {
             const ci = band.curveIndices[j]!;
             const curveTexelAbs = curveTexelPositions[ci]!;
@@ -334,6 +483,17 @@ export function packAppendGlyph(atlas: SharedAtlas, glyph: GlyphCurves): AtlasSl
 
     atlas.version++;
 
+    let flags = 0;
+    if (glyph.fillRule === "evenodd") {
+        flags |= GLYPH_FLAG_EVENODD;
+    }
+    if (isLinear) {
+        flags |= GLYPH_FLAG_LINEAR;
+    }
+    if (gradType !== 0) {
+        flags |= gradType << GLYPH_GRADIENT_TYPE_SHIFT;
+    }
+
     return {
         curveTexelStart: startTexel,
         glyphLocX,
@@ -342,6 +502,173 @@ export function packAppendGlyph(atlas: SharedAtlas, glyph: GlyphCurves): AtlasSl
         bandMaxY: bands.hBandCount - 1,
         vBandCount: bands.vBandCount,
         hBandCount: bands.hBandCount,
+        flags,
+    };
+}
+
+// ─── Internal: MULTICOLOR layer packing ───────────────────────────────────
+
+/** @internal Pack one quadratic outline (curve texels + band block, no gradient/flags) into the
+ *  atlas and return its band-block location. Used per MULTICOLOR layer. */
+function packOutlineBlock(atlas: SharedAtlas, curves: readonly QuadCurve[], bands: GlyphBands): { glyphLocX: number; glyphLocY: number } {
+    // Curve texels: two per quadratic curve, not straddling a row.
+    let curveTexel = atlas.curveTexelsUsed;
+    const positions: number[] = new Array(curves.length);
+    for (let i = 0; i < curves.length; i++) {
+        const rowStart = (curveTexel / TEX_WIDTH) | 0;
+        const rowLast = ((curveTexel + 1) / TEX_WIDTH) | 0;
+        if (rowStart !== rowLast) {
+            curveTexel = (rowStart + 1) * TEX_WIDTH;
+        }
+        positions[i] = curveTexel;
+        curveTexel += 2;
+    }
+    ensureCurveCapacity(atlas, curveTexel);
+    const cd = atlas.curveTexData;
+    for (let i = 0; i < curves.length; i++) {
+        const c = curves[i]!;
+        const o0 = positions[i]! * 4;
+        cd[o0] = c.p0x;
+        cd[o0 + 1] = c.p0y;
+        cd[o0 + 2] = c.p1x;
+        cd[o0 + 3] = c.p1y;
+        const o1 = (positions[i]! + 1) * 4;
+        cd[o1] = c.p2x;
+        cd[o1 + 1] = c.p2y;
+    }
+    atlas.curveTexelsUsed = curveTexel;
+
+    // Band block: headers must not straddle a row; followed by curve-index lists.
+    const headerCount = bands.hBandCount + bands.vBandCount;
+    let bandStart = atlas.bandTexelsUsed;
+    if (bandStart % TEX_WIDTH + headerCount > TEX_WIDTH) {
+        bandStart = (((bandStart / TEX_WIDTH) | 0) + 1) * TEX_WIDTH;
+    }
+    const glyphLocX = bandStart % TEX_WIDTH;
+    const glyphLocY = (bandStart / TEX_WIDTH) | 0;
+    const allBands = [...bands.hBands, ...bands.vBands];
+    let curveListOffset = headerCount;
+    const bandOffsets: number[] = new Array(allBands.length);
+    for (let i = 0; i < allBands.length; i++) {
+        bandOffsets[i] = curveListOffset;
+        curveListOffset += allBands[i]!.curveIndices.length;
+    }
+    ensureBandCapacity(atlas, bandStart + curveListOffset);
+    const bd = atlas.bandTexData;
+    for (let i = 0; i < allBands.length; i++) {
+        const di = (bandStart + i) * 4;
+        bd[di] = allBands[i]!.curveIndices.length;
+        bd[di + 1] = bandOffsets[i]!;
+    }
+    for (let i = 0; i < allBands.length; i++) {
+        const band = allBands[i]!;
+        const listStart = bandStart + bandOffsets[i]!;
+        for (let j = 0; j < band.curveIndices.length; j++) {
+            const abs = positions[band.curveIndices[j]!]!;
+            const di = (listStart + j) * 4;
+            bd[di] = abs % TEX_WIDTH;
+            bd[di + 1] = (abs / TEX_WIDTH) | 0;
+        }
+    }
+    atlas.bandTexelsUsed = bandStart + curveListOffset;
+    return { glyphLocX, glyphLocY };
+}
+
+/** @internal Pack a COLR-style layered glyph: each layer is an independent outline packed on a
+ *  shared band grid (same bounds + numBands), then a colour header lists (layerGlyphLoc, colour)
+ *  pairs. `glyphLoc` points at the header; the shader loops it compositing bottom → top. */
+function packAppendMulticolorGlyph(atlas: SharedAtlas, glyph: GlyphCurves): AtlasSlot {
+    const layers = glyph.layers!;
+    let maxCurves = 1;
+    for (const l of layers) {
+        maxCurves = Math.max(maxCurves, l.curves.length);
+    }
+    const numBands = Math.max(1, Math.min(8, Math.floor(maxCurves / 2)));
+
+    const locs: { glyphLocX: number; glyphLocY: number }[] = [];
+    for (const l of layers) {
+        const bands = buildBandsWith(l.curves, glyph.bounds, numBands);
+        locs.push(packOutlineBlock(atlas, l.curves, bands));
+    }
+
+    // Colour header: [layerCount], then per layer two texels — [glyphLoc.xy] and the packed
+    // colour ([.x = r + g·256, .y = b], bytes 0-255). Kept within one row for simple addressing.
+    const headerTexels = 1 + layers.length * 2;
+    let headerStart = atlas.bandTexelsUsed;
+    if (headerStart % TEX_WIDTH + headerTexels > TEX_WIDTH) {
+        headerStart = (((headerStart / TEX_WIDTH) | 0) + 1) * TEX_WIDTH;
+    }
+    ensureBandCapacity(atlas, headerStart + headerTexels);
+    const bd = atlas.bandTexData;
+    bd[headerStart * 4] = layers.length;
+    for (let i = 0; i < layers.length; i++) {
+        const loc = locs[i]!;
+        const c = layers[i]!.color;
+        const pLoc = (headerStart + 1 + i * 2) * 4;
+        bd[pLoc] = loc.glyphLocX;
+        bd[pLoc + 1] = loc.glyphLocY;
+        const pCol = (headerStart + 2 + i * 2) * 4;
+        const r = Math.round(clamp01(c[0]) * 255);
+        const g = Math.round(clamp01(c[1]) * 255);
+        const b = Math.round(clamp01(c[2]) * 255);
+        bd[pCol] = r + g * 256;
+        bd[pCol + 1] = b;
+    }
+    atlas.bandTexelsUsed = headerStart + headerTexels;
+
+    return {
+        curveTexelStart: 0,
+        glyphLocX: headerStart % TEX_WIDTH,
+        glyphLocY: (headerStart / TEX_WIDTH) | 0,
+        bandMaxX: numBands - 1,
+        bandMaxY: numBands - 1,
+        vBandCount: numBands,
+        hBandCount: numBands,
+        flags: GLYPH_FLAG_MULTICOLOR,
+    };
+}
+
+function clamp01(x: number): number {
+    return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+/** @internal Pack a native STROKE glyph: a closed contiguous quadratic run stored two points per
+ *  texel (on-curve in .xy, off-curve control in .zw) across `n+1` consecutive texels on one row.
+ *  glyphLoc points at the run start in the CURVE texture; the segment count goes in bits 9-11. */
+function packAppendStrokeGlyph(atlas: SharedAtlas, run: readonly QuadCurve[]): AtlasSlot {
+    const n = Math.min(7, run.length);
+    const texelCount = n + 1;
+    // Keep the whole run on one row (the shader walks consecutive columns).
+    let start = atlas.curveTexelsUsed;
+    if (start % TEX_WIDTH + texelCount > TEX_WIDTH) {
+        start = (((start / TEX_WIDTH) | 0) + 1) * TEX_WIDTH;
+    }
+    ensureCurveCapacity(atlas, start + texelCount);
+    const cd = atlas.curveTexData;
+    for (let i = 0; i < n; i++) {
+        const c = run[i]!;
+        const o = (start + i) * 4;
+        cd[o] = c.p0x;
+        cd[o + 1] = c.p0y;
+        cd[o + 2] = c.p1x;
+        cd[o + 3] = c.p1y;
+    }
+    // Final texel: the last segment's end point (closes the chain).
+    const last = run[n - 1]!;
+    const of = (start + n) * 4;
+    cd[of] = last.p2x;
+    cd[of + 1] = last.p2y;
+    atlas.curveTexelsUsed = start + texelCount;
+
+    return {
+        curveTexelStart: start,
+        glyphLocX: start % TEX_WIDTH,
+        glyphLocY: (start / TEX_WIDTH) | 0,
+        bandMaxX: 0,
+        bandMaxY: 0,
+        vBandCount: 1,
+        hBandCount: 1,
+        flags: n << GLYPH_STROKE_COUNT_SHIFT,
     };
 }
 
@@ -356,8 +683,13 @@ function curveAt(curves: readonly QuadCurve[], i: number): QuadCurve {
 }
 
 function buildBandsInternal(g: GlyphCurves): GlyphBands {
-    const { curves, bounds } = g;
-    const numBands = Math.max(1, Math.min(8, Math.floor(curves.length / 2)));
+    const numBands = Math.max(1, Math.min(8, Math.floor(g.curves.length / 2)));
+    return buildBandsWith(g.curves, g.bounds, numBands);
+}
+
+/** @internal Partition `curves` into `numBands`×`numBands` h/v bands over `bounds`. Exposed so
+ *  MULTICOLOR layers can share one band grid (identical bounds + numBands) with the shader. */
+export function buildBandsWith(curves: readonly QuadCurve[], bounds: GlyphBounds, numBands: number): GlyphBands {
     const { xMin, yMin, xMax, yMax } = bounds;
     const width = xMax - xMin;
     const height = yMax - yMin;
